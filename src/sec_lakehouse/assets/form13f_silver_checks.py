@@ -1,5 +1,5 @@
-"""Asset checks of the Silver 13F tables, slices S1 and S2 (M2 spec, "Data quality rules";
-ADR-005).
+"""Asset checks of the Silver 13F tables, slices S1 to S3 (M2 spec, "Data quality rules";
+ADR-004, ADR-005).
 
 Like Bronze, the checks run inside the asset, in two groups:
 - before any write (nothing is written if one blocks): SDQ4 dates and types, SDQ5 value unit,
@@ -9,6 +9,8 @@ Like Bronze, the checks run inside the asset, in two groups:
 
 SDQ6 is one check with two levels: it warns when any row is quarantined and blocks above the
 threshold. Every metric is a Spark aggregation that returns one row.
+
+The effective table (S3) has its own asset, with SDQ1, SDQ2 and SDQ8 after its write.
 """
 
 from __future__ import annotations
@@ -24,21 +26,29 @@ from sec_lakehouse.assets.form13f_checks import Check
 FILING_TABLE = "filing"
 HOLDING_TABLE = "holding"
 QUARANTINE_TABLE = "quarantine"
+EFFECTIVE_TABLE = "filing_effective"
 _FILING = frozenset({FILING_TABLE})
 _HOLDING = frozenset({HOLDING_TABLE})
 _QUARANTINE = frozenset({QUARANTINE_TABLE})
+_EFFECTIVE = frozenset({EFFECTIVE_TABLE})
 _ROWS = _FILING | _HOLDING
 
 SILVER_CHECKS: tuple[Check, ...] = (
-    Check("SDQ1", "sdq1_has_rows", "SDQ1: the data set has at least one Silver row.", True, _ROWS),
+    Check(
+        "SDQ1",
+        "sdq1_has_rows",
+        "SDQ1: the data set has at least one Silver row (filing_effective: the whole table).",
+        True,
+        _ROWS | _EFFECTIVE,
+    ),
     Check(
         "SDQ2",
         "sdq2_key_unique",
-        "SDQ2: the key is not null and unique (filing: whole table; holding: the accessions "
-        "this run is responsible for). On quarantine also: every row has reason codes and its "
-        "raw Bronze row.",
+        "SDQ2: the key is not null and unique (filing and filing_effective: whole table; "
+        "holding: the accessions this run is responsible for). On quarantine also: every row "
+        "has reason codes and its raw Bronze row.",
         True,
-        _ROWS | _QUARANTINE,
+        _ROWS | _QUARANTINE | _EFFECTIVE,
     ),
     Check(
         "SDQ3",
@@ -82,6 +92,26 @@ SILVER_CHECKS: tuple[Check, ...] = (
         _ROWS,
     ),
     Check(
+        "SDQ8",
+        "sdq8_effective_set",
+        "SDQ8: at most one BASE per (cik, period_of_report), and exactly one where the group "
+        "has an original or a restatement; every ADDITION comes after its BASE; the table holds "
+        "exactly the accessions of silver.form13f_filing.",
+        True,
+        _EFFECTIVE,
+    ),
+    Check(
+        "SDQ8_COUNTS",
+        "sdq8_effective_counts",
+        "SDQ8 counts: rows per role, additions with no base, groups with no original or "
+        "restatement, refiled originals, notice restatements after the BASE (Q7), same-day "
+        "base candidates, amendments without amendment_no, quarantined restatements (Q13). "
+        "Warns when an addition has no base, a group has no original or restatement, a notice "
+        "restatement follows the BASE, or a quarantined restatement's group has a BASE.",
+        False,
+        _EFFECTIVE,
+    ),
+    Check(
         "SDQ10",
         "sdq10_unrecognised_values",
         "SDQ10: counts unrecognised Y/N flags, unknown or misplaced amendment types, isamendment "
@@ -117,6 +147,7 @@ SILVER_CHECKS_BY_ID = {check.id: check for check in SILVER_CHECKS}
 
 
 def silver_check_specs(asset_keys: dict[str, AssetKey]) -> list[AssetCheckSpec]:
+    """The specs of every check declared for the tables in `asset_keys` (one asset's tables)."""
     return [
         AssetCheckSpec(
             check.name,
@@ -126,6 +157,7 @@ def silver_check_specs(asset_keys: dict[str, AssetKey]) -> list[AssetCheckSpec]:
         )
         for check in SILVER_CHECKS
         for table in sorted(check.tables)
+        if table in asset_keys
     ]
 
 

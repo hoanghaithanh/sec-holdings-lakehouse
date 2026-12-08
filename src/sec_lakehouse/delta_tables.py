@@ -17,20 +17,18 @@ OP = "_op"
 OLD_DATASET = "_old_dataset"
 
 
-def ensure_table(session: Any, path: str, schema: Any, partition_by: str) -> None:
+def ensure_table(session: Any, path: str, schema: Any, partition_by: str | None) -> None:
     """Create the table from its declared schema if it does not exist yet.
 
     So the first write never infers a schema; later writes must match it (schema enforcement).
+    `partition_by=None` creates an unpartitioned table.
     """
     from delta.tables import DeltaTable
 
-    (
-        DeltaTable.createIfNotExists(session)
-        .location(path)
-        .addColumns(schema)
-        .partitionedBy(partition_by)
-        .execute()
-    )
+    builder = DeltaTable.createIfNotExists(session).location(path).addColumns(schema)
+    if partition_by is not None:
+        builder = builder.partitionedBy(partition_by)
+    builder.execute()
 
 
 def date_literals(values: Iterable[date]) -> str:
@@ -80,8 +78,8 @@ def merge_change_set(
     path: str,
     changes: Any,
     keys: Sequence[str],
-    partition_column: str,
-    partitions: Iterable[date],
+    partition_column: str | None,
+    partitions: Iterable[date] = (),
 ) -> None:
     """Apply a change set in one `MERGE` that reads only `partitions` of the target.
 
@@ -89,14 +87,17 @@ def merge_change_set(
     delta-spark 3.3.3, ADR-005). Every changed row's old and new partition must be listed, so a
     row whose partition changes is moved, not duplicated. Each target row matches at most one
     change row (both sides are unique on the keys), and Delta fails the `MERGE` if not.
+
+    With `partition_column=None` the `MERGE` matches on the keys alone and reads the whole
+    target: only for small, unpartitioned tables (the effective table, ADR-004).
     """
     from delta.tables import DeltaTable
 
     columns = [c for c in changes.columns if c not in (OP, OLD_DATASET)]
     assignments: dict[str, Any] = {c: f"s.`{c}`" for c in columns}
-    condition = f"t.`{partition_column}` IN ({date_literals(partitions)}) AND " + " AND ".join(
-        f"t.`{k}` = s.`{k}`" for k in keys
-    )
+    condition = " AND ".join(f"t.`{k}` = s.`{k}`" for k in keys)
+    if partition_column is not None:
+        condition = f"t.`{partition_column}` IN ({date_literals(partitions)}) AND " + condition
     (
         DeltaTable.forPath(session, path)
         .alias("t")
