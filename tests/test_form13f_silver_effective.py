@@ -1,9 +1,9 @@
 """Amendment roles in `silver.form13f_filing_effective` (slice S3, ADR-004).
 
-Most cases test `resolve_roles` on small in-memory filing frames, which is fast. A few tests run
-the Silver job (the multi-asset, then the effective asset) on hand-made Bronze data sets to cover
-the writes, re-runs and checks; the real samples are covered in
-`test_form13f_silver_asset.py`, which already loads them.
+Most cases test `resolve_roles` on small in-memory filing frames, which is fast. The asset tests
+write `silver.form13f_filing` directly and run only the effective asset, because a run of the
+filing multi-asset costs about 30 seconds; one test runs both through Bronze, as the job does.
+The real samples are covered in `test_form13f_silver_asset.py`, which already loads them.
 """
 
 from __future__ import annotations
@@ -27,14 +27,20 @@ from test_form13f_silver_asset import (
 
 from sec_lakehouse.assets.form13f_silver import silver_form13f
 from sec_lakehouse.assets.form13f_silver_effective import silver_form13f_filing_effective
+from sec_lakehouse.delta_tables import ensure_table
 from sec_lakehouse.resources import LakehouseStorage, SparkResource
 from sec_lakehouse.sources.form13f.silver_effective import (
+    EFFECTIVE_OUTPUT,
     effective_set_problems,
     effective_warn_counts,
     resolve_roles,
 )
 from sec_lakehouse.sources.form13f.silver_schemas import (
     EFFECTIVE_COLUMNS,
+    FILING,
+    QUARANTINE,
+    RUN_COLUMNS,
+    filing_schema,
     quarantine_schema,
 )
 
@@ -352,11 +358,42 @@ def storage(tmp_path: Path) -> LakehouseStorage:
     return LakehouseStorage(root_uri=str(tmp_path / "lake"))
 
 
-def run_job(storage: LakehouseStorage, spark: SparkResource, key: str, ok: bool = True) -> Any:
-    """Both Silver assets in one partitioned run, as `form13f_silver_job` runs them."""
+def write_filings(
+    spark: SparkResource, storage: LakehouseStorage, rows: list[tuple[Any, ...]]
+) -> None:
+    """Make `silver.form13f_filing` hold exactly `rows` (the other columns null).
+
+    Much faster than running the filing multi-asset, and the effective asset reads nothing
+    else. Also creates the empty quarantine table that a Silver run would have created.
+    """
+    from pyspark.sql import functions as F
+
+    s = session(spark)
+    df = s.createDataFrame(rows, FILING_INPUT)
+    schema = filing_schema()
+    full = df.select(
+        *(
+            (F.col(c.name) if c.name in df.columns else F.lit(None)).cast(c.dataType).alias(c.name)
+            for c in schema.fields
+            if c.name not in RUN_COLUMNS
+        ),
+        F.lit(NOW).cast("timestamp").alias("_silver_processed_at"),
+        F.lit("filing-run").alias("_silver_run_id"),
+    )
+    path = storage.table_path("silver", FILING.name)
+    ensure_table(s, path, schema, FILING.partition_by)
+    full.write.format("delta").mode("overwrite").save(path)
+    ensure_table(
+        s,
+        storage.table_path("silver", QUARANTINE.name),
+        quarantine_schema(),
+        QUARANTINE.partition_by,
+    )
+
+
+def run_effective(storage: LakehouseStorage, spark: SparkResource, ok: bool = True) -> Any:
     result = materialize(
-        [silver_form13f, silver_form13f_filing_effective],
-        partition_key=key,
+        [silver_form13f_filing_effective],
         resources={"spark": spark, "storage": storage},
         raise_on_error=False,
     )
@@ -370,12 +407,18 @@ def effective_rows(spark: SparkResource, storage: LakehouseStorage) -> dict[str,
     }
 
 
+def changes(result: Any) -> tuple[int, int, int]:
+    meta = materialized(result)["form13f_filing_effective"]
+    return meta["inserted"].value, meta["updated"].value, meta["deleted"].value
+
+
 AMENDED = {"submissiontype": "13F-HR/A", "isamendment": "Y"}
 
 
-def test_job_writes_roles_and_a_rerun_changes_nothing(
+def test_job_runs_both_steps_and_writes_roles(
     storage: LakehouseStorage, spark_resource: SparkResource
 ) -> None:
+    """The one test through the whole Silver job: Bronze to filing to effective, one run."""
     land_bronze(
         storage,
         spark_resource,
@@ -394,7 +437,11 @@ def test_job_writes_roles_and_a_rerun_changes_nothing(
             ]
         ),
     )
-    first = run_job(storage, spark_resource, "2013q2")
+    result = materialize(
+        [silver_form13f, silver_form13f_filing_effective],
+        partition_key="2013q2",
+        resources={"spark": spark_resource, "storage": storage},
+    )
     rows = effective_rows(spark_resource, storage)
     assert {acc: r["effective_role"] for acc, r in rows.items()} == {
         accession(1): "BASE",
@@ -404,27 +451,35 @@ def test_job_writes_roles_and_a_rerun_changes_nothing(
     assert rows[accession(2)]["base_accession_number"] == accession(1)
     assert rows[accession(2)]["amendment_no"] == 1
     assert rows[accession(1)]["_dataset"] == "2013q2"
+    assert rows[accession(1)]["_silver_run_id"] == result.run_id
+    evaluations = checks(result)
+    for name in ("sdq1_has_rows", "sdq2_key_unique", "sdq8_effective_set"):
+        assert evaluations[("form13f_filing_effective", name)].passed, name
+    assert evaluations[("form13f_filing_effective", "sdq8_effective_counts")].passed
+    assert changes(result) == (3, 0, 0)
+    assert materialized(result)["form13f_filing_effective"]["after_dataset"].value == "2013q2"
+
+
+def test_writes_declared_table_and_a_rerun_changes_nothing(
+    storage: LakehouseStorage, spark_resource: SparkResource
+) -> None:
+    write_filings(
+        spark_resource,
+        storage,
+        [f("A1", date(2024, 5, 10)), new_holdings("A2", date(2024, 6, 1))],
+    )
+    first = run_effective(storage, spark_resource)
+    assert changes(first) == (2, 0, 0)
     df = read(spark_resource, storage, "form13f_filing_effective")
     assert [(c.name, c.dataType.simpleString()) for c in df.schema.fields] == [
         (name, kind) for name, kind, _ in EFFECTIVE_COLUMNS
     ]  # AC6
-    detail = (
-        session(spark_resource)
-        .sql(f"DESCRIBE DETAIL delta.`{storage.table_path('silver', 'form13f_filing_effective')}`")
-        .first()
-    )
+    path = storage.table_path("silver", "form13f_filing_effective")
+    detail = session(spark_resource).sql(f"DESCRIBE DETAIL delta.`{path}`").first()
     assert detail["partitionColumns"] == []  # not partitioned (ADR-004)
-    evaluations = checks(first)
-    for name in ("sdq1_has_rows", "sdq2_key_unique", "sdq8_effective_set"):
-        assert evaluations[("form13f_filing_effective", name)].passed, name
-    assert evaluations[("form13f_filing_effective", "sdq8_effective_counts")].passed
-    meta = materialized(first)["form13f_filing_effective"]
-    assert (meta["inserted"].value, meta["updated"].value, meta["deleted"].value) == (3, 0, 0)
-    assert meta["after_dataset"].value == "2013q2"
 
-    second = run_job(storage, spark_resource, "2013q2")
-    meta = materialized(second)["form13f_filing_effective"]
-    assert (meta["inserted"].value, meta["updated"].value, meta["deleted"].value) == (0, 0, 0)
+    second = run_effective(storage, spark_resource)
+    assert changes(second) == (0, 0, 0)
     assert {r["_silver_run_id"] for r in effective_rows(spark_resource, storage).values()} == {
         first.run_id
     }
@@ -433,107 +488,65 @@ def test_job_writes_roles_and_a_rerun_changes_nothing(
 def test_a_later_restatement_supersedes_and_a_dropped_filing_leaves(
     storage: LakehouseStorage, spark_resource: SparkResource
 ) -> None:
-    land_bronze(
-        storage,
-        spark_resource,
-        "2013q2",
-        bronze_rows([filing(1), filing(2, cik="0000000002"), filing(4, cik="0000000004")]),
-    )
-    first = run_job(storage, spark_resource, "2013q2").run_id
-    # A restatement of filer 1's 2013 Q1 report, filed a quarter later.
-    land_bronze(
-        storage,
-        spark_resource,
-        "2013q3",
-        bronze_rows(
-            [
-                filing(
-                    5,
-                    filing_date="15-AUG-2013",
-                    amendmenttype="RESTATEMENT",
-                    amendmentno="1",
-                    **AMENDED,
-                )
-            ]
-        ),
-    )
-    second = run_job(storage, spark_resource, "2013q3")
-    rows = effective_rows(spark_resource, storage)
-    assert rows[accession(1)]["effective_role"] == "SUPERSEDED"
-    assert rows[accession(1)]["superseded_by_accession_number"] == accession(5)
-    assert rows[accession(1)]["_silver_run_id"] == second.run_id  # changed: new run id
-    assert rows[accession(5)]["effective_role"] == "BASE"
-    assert rows[accession(2)]["_silver_run_id"] == first  # unchanged rows keep theirs
-    meta = materialized(second)["form13f_filing_effective"]
-    assert (meta["inserted"].value, meta["updated"].value, meta["deleted"].value) == (1, 1, 0)
+    a1 = f("A1", date(2024, 5, 10))
+    b1 = f("B1", date(2024, 5, 10), cik="2")
+    c1 = f("C1", date(2024, 5, 10), cik="3")
+    write_filings(spark_resource, storage, [a1, b1, c1])
+    first = run_effective(storage, spark_resource).run_id
 
-    # Filing 4 leaves Bronze on a re-land of 2013q2, so it leaves both Silver tables.
-    land_bronze(
-        storage,
-        spark_resource,
-        "2013q2",
-        bronze_rows([filing(1), filing(2, cik="0000000002")]),
-    )
-    third = run_job(storage, spark_resource, "2013q2")
-    assert set(effective_rows(spark_resource, storage)) == {
-        accession(1),
-        accession(2),
-        accession(5),
-    }
-    meta = materialized(third)["form13f_filing_effective"]
-    assert (meta["inserted"].value, meta["updated"].value, meta["deleted"].value) == (0, 0, 1)
+    # A later data set brings a restatement of A's report.
+    write_filings(spark_resource, storage, [a1, b1, c1, restatement("A2", date(2024, 8, 15))])
+    second = run_effective(storage, spark_resource)
+    rows = effective_rows(spark_resource, storage)
+    assert rows["A1"]["effective_role"] == "SUPERSEDED"
+    assert rows["A1"]["superseded_by_accession_number"] == "A2"
+    assert rows["A1"]["_silver_run_id"] == second.run_id  # changed: new run id
+    assert rows["A2"]["effective_role"] == "BASE"
+    assert rows["B1"]["_silver_run_id"] == first  # unchanged rows keep theirs
+    assert changes(second) == (1, 1, 0)
+
+    # C1 leaves Silver (a re-land dropped it), so it leaves the effective table.
+    write_filings(spark_resource, storage, [a1, b1, restatement("A2", date(2024, 8, 15))])
+    third = run_effective(storage, spark_resource)
+    assert set(effective_rows(spark_resource, storage)) == {"A1", "A2", "B1"}
+    assert changes(third) == (0, 0, 1)
     assert checks(third)[("form13f_filing_effective", "sdq8_effective_set")].passed
 
 
-@pytest.mark.parametrize("order", [("2013q2", "2013q3"), ("2013q3", "2013q2")])
-def test_backfill_order_does_not_change_the_table(
-    order: tuple[str, str], storage: LakehouseStorage, spark_resource: SparkResource
+def test_the_result_depends_only_on_the_final_filing_table(
+    tmp_path: Path, spark_resource: SparkResource
 ) -> None:
-    """AC8: the last effective step sees the final filing table, whatever ran first."""
-    data = {
-        "2013q2": bronze_rows([filing(1), filing(2, cik="0000000002")]),
-        "2013q3": bronze_rows(
-            [
-                filing(
-                    5,
-                    filing_date="15-AUG-2013",
-                    amendmenttype="RESTATEMENT",
-                    amendmentno="1",
-                    **AMENDED,
-                ),
-                filing(
-                    6,
-                    cik="0000000002",
-                    filing_date="16-AUG-2013",
-                    amendmenttype="NEW HOLDINGS",
-                    amendmentno="1",
-                    **AMENDED,
-                ),
-            ]
-        ),
-    }
-    for key in ("2013q2", "2013q3"):  # complete Bronze first (Q8)
-        land_bronze(storage, spark_resource, key, data[key])
-    for key in order:
-        run_job(storage, spark_resource, key)
-    rows = effective_rows(spark_resource, storage)
-    assert {acc: (r["effective_role"], r["base_accession_number"]) for acc, r in rows.items()} == {
-        accession(1): ("SUPERSEDED", None),
-        accession(2): ("BASE", accession(2)),
-        accession(5): ("BASE", accession(5)),
-        accession(6): ("ADDITION", accession(2)),
-    }
+    """AC8: whatever states the filing table went through, the last run gives the same roles."""
+    final = [
+        f("A1", date(2024, 5, 10)),
+        restatement("A2", date(2024, 8, 15)),
+        f("B1", date(2024, 5, 10), cik="2"),
+        new_holdings("B2", date(2024, 8, 16), cik="2"),
+    ]
+    direct = LakehouseStorage(root_uri=str(tmp_path / "direct"))
+    write_filings(spark_resource, direct, final)
+    run_effective(direct, spark_resource)
+
+    stepwise = LakehouseStorage(root_uri=str(tmp_path / "stepwise"))
+    write_filings(spark_resource, stepwise, [final[1], final[3]])  # later data set first
+    run_effective(stepwise, spark_resource)
+    write_filings(spark_resource, stepwise, final)
+    run_effective(stepwise, spark_resource)
+
+    def business(storage: LakehouseStorage) -> dict[str, tuple[Any, ...]]:
+        return {
+            acc: tuple(r[c] for c in EFFECTIVE_OUTPUT)
+            for acc, r in effective_rows(spark_resource, storage).items()
+        }
+
+    assert business(stepwise) == business(direct)
+    assert business(direct)["B2"][EFFECTIVE_OUTPUT.index("effective_role")] == "ADDITION"
 
 
 def test_effective_alone_needs_the_filing_table(
     storage: LakehouseStorage, spark_resource: SparkResource
 ) -> None:
-    result = materialize(
-        [silver_form13f_filing_effective],
-        resources={"spark": spark_resource, "storage": storage},
-        raise_on_error=False,
-    )
-    assert not result.success
+    run_effective(storage, spark_resource, ok=False)
 
 
 @pytest.mark.parametrize(

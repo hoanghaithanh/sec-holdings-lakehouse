@@ -282,7 +282,11 @@ Both steps use the `delta_writes` pool, so there is still one Delta writer at a 
 
 ## Tests
 
-`tests/test_form13f_silver_effective.py`:
+`tests/test_form13f_silver_effective.py`. Except for the first job test, the asset tests write
+`silver.form13f_filing` straight from a few rows (`write_filings`) and run only the effective
+asset: a run of the filing multi-asset costs about 30 seconds, and the effective step reads
+nothing else.
+
 
 | Test | What it proves |
 |---|---|
@@ -297,9 +301,10 @@ Both steps use the `delta_writes` pool, so there is still one Delta writer at a 
 | `test_roles_do_not_depend_on_row_order` | shuffled input, same roles |
 | `test_sdq8_passes_on_resolved_roles`, `test_sdq8_catches_a_broken_table` | SDQ8 passes on good data and finds each kind of broken row |
 | `test_sdq8_counts` | every warn count, including Q7 and Q13 |
-| `test_job_writes_roles_and_a_rerun_changes_nothing` | the job on Bronze data: roles, schema, not partitioned, checks, rerun = 0 changes |
-| `test_a_later_restatement_supersedes_and_a_dropped_filing_leaves` | a new data set flips an old row (new run id only there), a re-land deletes a row |
-| `test_backfill_order_does_not_change_the_table` | AC8 at job level: two data sets in both orders give the same roles |
+| `test_job_runs_both_steps_and_writes_roles` | the only test through the whole job: Bronze, filing multi-asset, then the effective step in one partitioned run |
+| `test_writes_declared_table_and_a_rerun_changes_nothing` | declared schema, not partitioned, rerun = 0 changes with run ids kept |
+| `test_a_later_restatement_supersedes_and_a_dropped_filing_leaves` | a new restatement flips an old row (new run id only there), a dropped filing is deleted |
+| `test_the_result_depends_only_on_the_final_filing_table` | AC8: reaching the same filing table in steps or at once gives the same roles |
 | `test_effective_alone_needs_the_filing_table` | clear failure before any Silver run |
 | `test_effective_declares_its_checks`, `test_the_silver_job_runs_the_effective_step` | AC16 and the job wiring |
 
