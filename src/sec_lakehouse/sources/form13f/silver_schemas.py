@@ -19,8 +19,21 @@ if TYPE_CHECKING:
 
 # --- rules -----------------------------------------------------------------------------------
 
-SUBMISSION_TYPES = ("13F-HR", "13F-HR/A", "13F-NT", "13F-NT/A")
-AMENDMENT_TYPES = ("RESTATEMENT", "NEW HOLDINGS")
+ORIGINAL_REPORT = "13F-HR"
+AMENDED_REPORT = "13F-HR/A"
+NOTICE_TYPES = ("13F-NT", "13F-NT/A")
+SUBMISSION_TYPES = (ORIGINAL_REPORT, AMENDED_REPORT, *NOTICE_TYPES)
+RESTATEMENT = "RESTATEMENT"
+NEW_HOLDINGS = "NEW HOLDINGS"
+AMENDMENT_TYPES = (RESTATEMENT, NEW_HOLDINGS)
+
+# Roles in silver.form13f_filing_effective (ADR-004, "Roles").
+BASE = "BASE"
+ADDITION = "ADDITION"
+SUPERSEDED = "SUPERSEDED"
+NOT_HOLDINGS = "NOT_HOLDINGS"
+UNCLASSIFIED = "UNCLASSIFIED"
+EFFECTIVE_ROLES = (BASE, ADDITION, SUPERSEDED, NOT_HOLDINGS, UNCLASSIFIED)
 
 # "Starting on January 3, 2023, market value is reported rounded to the nearest dollar.
 # Previously, market value was reported in thousands." (SEC readme). Applied by filing date.
@@ -62,6 +75,9 @@ HOLDING = SilverTable("form13f_holding", ("accession_number", "infotable_sk"), "
 QUARANTINE = SilverTable(
     "form13f_quarantine", ("source_table", "_dataset", "_source_line"), "_dataset"
 )
+# Small (one row per filing) and recomputed whole every run, so not partitioned (ADR-004).
+EFFECTIVE_NAME = "form13f_filing_effective"
+EFFECTIVE_KEYS = ("accession_number",)
 
 # Written on every insert or update, and ignored when comparing old and new rows (ADR-005).
 RUN_COLUMNS = ("_silver_processed_at", "_silver_run_id")
@@ -148,6 +164,26 @@ QUARANTINE_COLUMNS: tuple[tuple[str, str, bool], ...] = (
     ("_silver_run_id", "string", False),
 )
 
+EFFECTIVE_COLUMNS: tuple[tuple[str, str, bool], ...] = (
+    ("accession_number", "string", False),
+    # Copied from the Silver filing row.
+    ("cik", "string", True),
+    ("period_of_report", "date", False),
+    ("filing_date", "date", False),
+    ("submission_type", "string", True),
+    ("amendment_no", "int", True),
+    ("amendment_type", "string", True),
+    # How the filing takes part in the effective report of its (cik, period_of_report).
+    ("effective_role", "string", False),
+    ("base_accession_number", "string", True),
+    ("superseded_by_accession_number", "string", True),
+    ("base_missing", "boolean", False),
+    ("_dataset", "string", False),
+    ("_source_line", "bigint", False),
+    ("_silver_processed_at", "timestamp", False),
+    ("_silver_run_id", "string", False),
+)
+
 
 def column_names(columns: tuple[tuple[str, str, bool], ...]) -> list[str]:
     return [name for name, _, _ in columns]
@@ -181,3 +217,7 @@ def holding_schema() -> StructType:
 
 def quarantine_schema() -> StructType:
     return _struct(QUARANTINE_COLUMNS)
+
+
+def effective_schema() -> StructType:
+    return _struct(EFFECTIVE_COLUMNS)
