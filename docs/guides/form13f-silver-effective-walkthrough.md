@@ -247,7 +247,7 @@ is what AC7 ("re-running changes nothing") checks.
 |---|---|---|
 | SDQ1 `sdq1_has_rows` | block | the table has rows |
 | SDQ2 `sdq2_key_unique` | block | null or repeated `accession_number` |
-| SDQ8 `sdq8_effective_set` | block | groups with two BASEs; groups with an original or restatement but no BASE; ADDITIONs not after their BASE (or pointing at a row that is not a BASE of the same group); accessions in the filing table but not here, and the other way round |
+| SDQ8 `sdq8_effective_set` | block | groups with two BASEs; groups with an original or restatement but no BASE; ADDITIONs not after their BASE (or pointing at a row that is not a BASE of the same group); SUPERSEDED rows not before the BASE that replaced them (same test); accessions in the filing table but not here, and the other way round |
 | SDQ8 counts `sdq8_effective_counts` | warn | rows per role, `base_missing`, groups with no base candidate (Q9), refiled originals, notice restatements after the BASE (Q7), same-day base candidates, amendments without `amendment_no`, quarantined restatements (Q13) |
 
 `effective_set_problems` re-derives the rules from the stored rows instead of trusting
@@ -299,6 +299,7 @@ Both steps use the `delta_writes` pool, so there is still one Delta writer at a 
 | `test_sdq8_counts` | every warn count, including Q7 and Q13 |
 | `test_job_writes_roles_and_a_rerun_changes_nothing` | the job on Bronze data: roles, schema, not partitioned, checks, rerun = 0 changes |
 | `test_a_later_restatement_supersedes_and_a_dropped_filing_leaves` | a new data set flips an old row (new run id only there), a re-land deletes a row |
+| `test_backfill_order_does_not_change_the_table` | AC8 at job level: two data sets in both orders give the same roles |
 | `test_effective_alone_needs_the_filing_table` | clear failure before any Silver run |
 | `test_effective_declares_its_checks`, `test_the_silver_job_runs_the_effective_step` | AC16 and the job wiring |
 

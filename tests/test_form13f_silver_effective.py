@@ -234,6 +234,7 @@ def test_sdq8_passes_on_resolved_roles(spark_resource: SparkResource) -> None:
         "groups_with_several_bases": 0,
         "groups_without_base": 0,
         "additions_not_after_base": 0,
+        "superseded_not_before_base": 0,
         "missing_filings": 0,
         "extra_filings": 0,
     }
@@ -250,6 +251,8 @@ def test_sdq8_catches_a_broken_table(spark_resource: SparkResource) -> None:
             f("B1", date(2024, 5, 10), cik="0000000002"),
             restatement("B2", date(2024, 6, 1), cik="0000000002"),
             f("C1", date(2024, 5, 10), cik="0000000003"),
+            f("D1", date(2024, 5, 10), cik="0000000004"),
+            restatement("D2", date(2024, 6, 1), cik="0000000004"),
         ],
     )
     role = F.col("effective_role")
@@ -267,6 +270,17 @@ def test_sdq8_catches_a_broken_table(spark_resource: SparkResource) -> None:
             F.when(acc == "A2", F.lit("A2")).otherwise(F.col("base_accession_number")),
         )
         .withColumn("effective_role", F.when(acc == "A2", F.lit("ADDITION")).otherwise(role))
+        # D2 (the later restatement) marked as superseded by D1: wrong way round
+        .withColumn(
+            "effective_role",
+            F.when(acc == "D2", F.lit("SUPERSEDED"))
+            .when(acc == "D1", F.lit("BASE"))
+            .otherwise(F.col("effective_role")),
+        )
+        .withColumn(
+            "superseded_by_accession_number",
+            F.when(acc == "D2", F.lit("D1")).otherwise(F.col("superseded_by_accession_number")),
+        )
         .where(acc != "C1")
         .unionByName(
             effective.where(acc == "C1").withColumn("effective_role", F.lit("UNCLASSIFIED"))
@@ -282,6 +296,7 @@ def test_sdq8_catches_a_broken_table(spark_resource: SparkResource) -> None:
     assert problems["groups_with_several_bases"] == 1  # B
     assert problems["groups_without_base"] == 1  # C has an original but no BASE
     assert problems["additions_not_after_base"] == 1  # A2
+    assert problems["superseded_not_before_base"] == 1  # D2
     assert problems["missing_filings"] == 0
     assert problems["extra_filings"] == 2  # A1 (left the filing table) and Z9
 
@@ -468,6 +483,46 @@ def test_a_later_restatement_supersedes_and_a_dropped_filing_leaves(
     meta = materialized(third)["form13f_filing_effective"]
     assert (meta["inserted"].value, meta["updated"].value, meta["deleted"].value) == (0, 0, 1)
     assert checks(third)[("form13f_filing_effective", "sdq8_effective_set")].passed
+
+
+@pytest.mark.parametrize("order", [("2013q2", "2013q3"), ("2013q3", "2013q2")])
+def test_backfill_order_does_not_change_the_table(
+    order: tuple[str, str], storage: LakehouseStorage, spark_resource: SparkResource
+) -> None:
+    """AC8: the last effective step sees the final filing table, whatever ran first."""
+    data = {
+        "2013q2": bronze_rows([filing(1), filing(2, cik="0000000002")]),
+        "2013q3": bronze_rows(
+            [
+                filing(
+                    5,
+                    filing_date="15-AUG-2013",
+                    amendmenttype="RESTATEMENT",
+                    amendmentno="1",
+                    **AMENDED,
+                ),
+                filing(
+                    6,
+                    cik="0000000002",
+                    filing_date="16-AUG-2013",
+                    amendmenttype="NEW HOLDINGS",
+                    amendmentno="1",
+                    **AMENDED,
+                ),
+            ]
+        ),
+    }
+    for key in ("2013q2", "2013q3"):  # complete Bronze first (Q8)
+        land_bronze(storage, spark_resource, key, data[key])
+    for key in order:
+        run_job(storage, spark_resource, key)
+    rows = effective_rows(spark_resource, storage)
+    assert {acc: (r["effective_role"], r["base_accession_number"]) for acc, r in rows.items()} == {
+        accession(1): ("SUPERSEDED", None),
+        accession(2): ("BASE", accession(2)),
+        accession(5): ("BASE", accession(5)),
+        accession(6): ("ADDITION", accession(2)),
+    }
 
 
 def test_effective_alone_needs_the_filing_table(

@@ -148,6 +148,8 @@ def effective_set_problems(effective: Any, filings: Any) -> dict[str, int]:
       but no BASE;
     - `additions_not_after_base`: an ADDITION whose order is not after its BASE's, or whose
       BASE is not a BASE of the same group;
+    - `superseded_not_before_base`: a SUPERSEDED row whose order is not before the filing that
+      replaced it, or that is not replaced by a BASE of the same group;
     - `missing_filings`, `extra_filings`: accessions of `silver.form13f_filing` not in the
       table, and the other way round.
     """
@@ -171,17 +173,30 @@ def effective_set_problems(effective: Any, filings: Any) -> dict[str, int]:
         F.col("period_of_report").alias("_base_period"),
         order_key().alias("_base_ord"),
     )
+
+    def linked_to_base(rows: Any, link: str) -> Any:
+        """`rows` joined to the BASE that `link` names (base columns null when there is none)."""
+        return rows.join(bases.withColumnRenamed("base_accession_number", link), link, "left")
+
+    def not_in_base_group() -> Any:
+        return (
+            F.col("_base_ord").isNull()
+            | ~F.col("cik").eqNullSafe(F.col("_base_cik"))
+            | (F.col("period_of_report") != F.col("_base_period"))
+        )
+
     additions = effective.where(
         (F.col("effective_role") == ADDITION) & F.col("base_accession_number").isNotNull()
     )
     misplaced = (
-        additions.join(bases, "base_accession_number", "left")
-        .where(
-            F.col("_base_ord").isNull()
-            | ~F.col("cik").eqNullSafe(F.col("_base_cik"))
-            | (F.col("period_of_report") != F.col("_base_period"))
-            | (order_key() <= F.col("_base_ord"))
-        )
+        linked_to_base(additions, "base_accession_number")
+        .where(not_in_base_group() | (order_key() <= F.col("_base_ord")))
+        .count()
+    )
+    superseded = effective.where(F.col("effective_role") == SUPERSEDED)
+    stale = (
+        linked_to_base(superseded, "superseded_by_accession_number")
+        .where(not_in_base_group() | (order_key() >= F.col("_base_ord")))
         .count()
     )
     keys = ["accession_number"]
@@ -191,6 +206,7 @@ def effective_set_problems(effective: Any, filings: Any) -> dict[str, int]:
         "groups_with_several_bases": int(g["several"] or 0),
         "groups_without_base": int(g["without"] or 0),
         "additions_not_after_base": int(misplaced),
+        "superseded_not_before_base": int(stale),
         "missing_filings": int(missing),
         "extra_filings": int(extra),
     }

@@ -130,12 +130,18 @@ def silver_form13f_filing_effective(
     finally:
         changes.unpersist()
 
-    effective = session.read.format("delta").load(effective_path)
+    # Small, and read by about ten check queries: keep it in memory for them.
+    effective = (
+        session.read.format("delta").load(effective_path).persist(StorageLevel.MEMORY_AND_DISK)
+    )
     quarantine = session.read.format("delta").load(quarantine_path)
-    rows = effective.count()
-    keys = key_problems(effective, EFFECTIVE_KEYS)
-    problems = effective_set_problems(effective, filings)
-    counts = effective_warn_counts(effective, quarantine)
+    try:
+        rows = effective.count()
+        keys = key_problems(effective, EFFECTIVE_KEYS)
+        problems = effective_set_problems(effective, filings)
+        counts = effective_warn_counts(effective, quarantine)
+    finally:
+        effective.unpersist()
     context.log.info(
         "filing_effective after %s: inserted %d, updated %d, deleted %d; %s",
         trigger,
