@@ -198,6 +198,7 @@ def test_sdq12_counts_count_and_value_mismatches(spark_resource: SparkResource) 
     assert metrics["entry_count_mismatch"] == 3  # COUNT, BOTH, NOLINES
     assert metrics["value_total_mismatch"] == 3  # VALUE, BOTH, NOLINES
     assert failures == metrics["mismatched_filings"] == 4
+    assert metrics["unit_mix_suspects"] == 0  # off, but not by a factor of 1000
     assert metrics["examples"] == "BOTH, COUNT, NOLINES, VALUE"
 
 
@@ -231,3 +232,20 @@ def test_sdq12_compares_in_the_filing_unit(spark_resource: SparkResource) -> Non
         [holding("K", 6_336, 100_000, "THOUSANDS"), holding("K", 50, 1_000, "THOUSANDS")],
     )
     assert failures == 0
+
+
+def test_sdq12_counts_lines_and_total_in_different_units(spark_resource: SparkResource) -> None:
+    failures, metrics = totals(
+        spark_resource,
+        [
+            summary("LINES_IN_DOLLARS", 2, 6_386),  # total in thousands
+            summary("TOTAL_IN_DOLLARS", 1, 5_304_131),  # lines in thousands
+        ],
+        [
+            holding("LINES_IN_DOLLARS", 6_336_000, 100_000),
+            holding("LINES_IN_DOLLARS", 50_000, 1_000),
+            holding("TOTAL_IN_DOLLARS", 5_304, 14_219),
+        ],
+    )
+    assert metrics["unit_mix_suspects"] == 2
+    assert failures == metrics["value_total_mismatch"] == 2

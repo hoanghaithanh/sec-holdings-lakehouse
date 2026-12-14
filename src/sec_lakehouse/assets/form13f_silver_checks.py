@@ -142,8 +142,9 @@ SILVER_CHECKS: tuple[Check, ...] = (
         "SDQ12",
         "sdq12_table_totals",
         "SDQ12: per filing of the data set, the holding line count equals tableentrytotal and "
-        "the sum of value_reported is within 1% (plus rounding) of tablevaluetotal. Skips "
-        "filings with quarantined lines, confidential omissions or no summary page.",
+        "the sum of value_reported is within the larger of 1% and 1 unit per line of "
+        "tablevaluetotal; counts sums about 1000 x off (lines and total in different units). "
+        "Skips filings with quarantined lines, confidential omissions or no summary page.",
         False,
         _FILING,
     ),
@@ -416,12 +417,19 @@ def table_totals(
     set; they are matched on accession), `quarantine` the data set's quarantine rows. A filing
     is skipped when it has no summary page (notices), claims a confidential omission, or lost
     lines to quarantine, because its lines then cannot add up. Counts must match exactly; the
-    value sum within `TABLE_VALUE_TOLERANCE` of the total plus 1 unit per line, since each line
-    and the total are rounded on their own. Both sides are in the filing's own unit.
+    value sum within the larger of `TABLE_VALUE_TOLERANCE` of the total and 1 unit per line,
+    since each line and the total are rounded on their own. Both sides are in the filing's own
+    unit. `unit_mix_suspects` counts compared filings whose sum is about 1000 x the total or
+    1/1000 of it: lines and total in different units (the spec leaves unverified that
+    `tablevaluetotal` follows the unit rule of `value`).
     """
     from pyspark.sql import functions as F
 
-    from sec_lakehouse.sources.form13f.silver_schemas import EXAMPLE_LIMIT, TABLE_VALUE_TOLERANCE
+    from sec_lakehouse.sources.form13f.silver_schemas import (
+        EXAMPLE_LIMIT,
+        TABLE_VALUE_TOLERANCE,
+        UNIT_MIX_RATIO,
+    )
 
     per_line = (
         holdings.join(filings.select("accession_number"), "accession_number", "left_semi")
@@ -465,6 +473,14 @@ def table_totals(
         & (F.abs(value_sum - F.col("value_total")) > allowed)
     )
 
+    ratio = value_sum / F.col("value_total")
+    unit_mix = (
+        compared
+        & (F.col("value_total") > 0)
+        & (value_sum > 0)
+        & (ratio.between(*UNIT_MIX_RATIO) | (1 / ratio).between(*UNIT_MIX_RATIO))
+    )
+
     def count(condition: Any) -> Any:
         return F.sum(F.when(condition, 1).otherwise(0))
 
@@ -477,6 +493,7 @@ def table_totals(
         count(count_off).alias("count_off"),
         count(value_off).alias("value_off"),
         count(count_off | value_off).alias("mismatched"),
+        count(unit_mix).alias("unit_mix"),
         F.slice(
             F.sort_array(F.collect_list(F.when(count_off | value_off, F.col("accession_number")))),
             1,
@@ -494,5 +511,6 @@ def table_totals(
         "entry_count_mismatch": int(row["count_off"] or 0),
         "value_total_mismatch": int(row["value_off"] or 0),
         "mismatched_filings": mismatched,
+        "unit_mix_suspects": int(row["unit_mix"] or 0),
         "examples": ", ".join(row["examples"] or []) or "none",
     }

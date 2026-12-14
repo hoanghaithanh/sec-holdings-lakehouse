@@ -51,6 +51,7 @@ classDiagram
         <<module, constants>>
         PRICE_PER_SHARE_BAND = (1, 1000)
         TABLE_VALUE_TOLERANCE = 0.01
+        UNIT_MIX_RATIO = (500, 2000)
         EXAMPLE_LIMIT = 5
     }
     silver_form13f --> form13f_silver_checks_py : after the writes
@@ -81,7 +82,7 @@ flowchart TD
     Q --> S12
     H2[holding rows of the touched periods] --> S12
     S12 --> K{skip: no summary page, confidential, quarantined line}
-    K -- compared --> M{line count = table_entry_total? value sum within 1% + rounding?}
+    K -- compared --> M{line count = table_entry_total? value sum within max of 1% and rounding?}
     M --> R12[SDQ12 result on silver/form13f_filing]
 ```
 
@@ -129,6 +130,10 @@ lines of a data set would have to be wrong before its median leaves the band.
      the total are rounded on their own, so a sum of 300 rounded lines can be off by up to about
      one unit per line.
 5. `failures` = filings with either mismatch.
+6. `unit_mix_suspects` (a metric, not an extra failure) counts compared filings whose sum is
+   between 500 and 2000 times the total, or the inverse. Those lines and that total were filed in
+   different units: the spec leaves open whether `tablevaluetotal` always follows the same unit
+   rule as `value`, and this count answers it on real data.
 
 ## Who talks to whom
 
@@ -175,6 +180,7 @@ sequenceDiagram
 | `test_sdq12_counts_count_and_value_mismatches` | count, value, both, and a report with no lines |
 | `test_sdq12_skips_filings_that_cannot_add_up` | notices, confidential omissions, quarantined lines |
 | `test_sdq12_compares_in_the_filing_unit` | thousands against thousands, no conversion |
+| `test_sdq12_counts_lines_and_total_in_different_units` | a sum 1000 x the total, and 1/1000 of it, are named as unit mixes |
 
 In `tests/test_form13f_silver_asset.py` (no extra asset runs, it reuses lakes the file builds):
 

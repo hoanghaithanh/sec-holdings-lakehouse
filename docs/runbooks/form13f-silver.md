@@ -146,7 +146,9 @@ To recompute only the effective table (for example after such a fix), materializ
     rule stays by filing date; a real pattern goes to Thanh, never into a silent patch.
 - SDQ12 (`sdq12_table_totals` on the filing table): per filing, the holding line count should
   equal the summary page's `table_entry_total`, and the sum of `value_reported` should be within
-  1% (plus 1 unit per line, for rounding) of `table_value_total_reported`. Filings without a
+  the larger of 1% and 1 unit per line (for rounding) of `table_value_total_reported`.
+  `unit_mix_suspects` counts filings whose sum is about 1000 x (or 1/1000 of) the total, which
+  means the lines and the total were filed in different units: open the `examples`. Filings without a
   summary page (notices), with `is_confidential_omitted`, or with a quarantined line are skipped
   and counted. The test samples keep 20 lines per filing, so every compared sample filing
   mismatches; on real data a mismatch rate above a few percent is worth tuning
