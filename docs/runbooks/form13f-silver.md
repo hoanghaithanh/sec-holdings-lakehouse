@@ -132,6 +132,25 @@ To recompute only the effective table (for example after such a fix), materializ
   acceptance report.
 - SDQ13 (`cusip_format_not_ok`): holding lines whose CUSIP is not 9 letters or digits, kept as
   filed. Real 2013 data has CUSIPs that lost their leading zeros (`1282102` for `001282102`).
+- SDQ9 (`sdq9_unit_sanity` on the holding table): the data set's median price per share
+  (`value_usd / shares_or_principal` over `SH` lines) should be between $1 and $1,000.
+  - `median_outside_band = 1` means the unit rule itself looks wrong for the data set (every line
+    x 1000 too big or too small). Stop and report it before you backfill further.
+  - `thousands_filings_above_band`: filings before 2023-01-03 whose own median is above $1,000,
+    which is what a filer that already used dollars (an early adopter) looks like.
+  - `dollars_filings_below_band`: filings from 2023-01-03 whose own median is below $1, which is
+    what a filer that still used thousands looks like. The 2026 sample has two
+    (`0001906967-26-000006`, `0002107460-26-000003`).
+  - `examples` lists up to 5 accessions. A fund that only holds penny stocks, or only Berkshire A
+    shares, trips the per-filing counts too, so open a few before drawing conclusions. The unit
+    rule stays by filing date; a real pattern goes to Thanh, never into a silent patch.
+- SDQ12 (`sdq12_table_totals` on the filing table): per filing, the holding line count should
+  equal the summary page's `table_entry_total`, and the sum of `value_reported` should be within
+  1% (plus 1 unit per line, for rounding) of `table_value_total_reported`. Filings without a
+  summary page (notices), with `is_confidential_omitted`, or with a quarantined line are skipped
+  and counted. The test samples keep 20 lines per filing, so every compared sample filing
+  mismatches; on real data a mismatch rate above a few percent is worth tuning
+  `TABLE_VALUE_TOLERANCE` or a closer look at `examples`.
 - SDQ8 counts on `silver/form13f_filing_effective` (the whole table, not one data set):
   - `base_missing`: `NEW HOLDINGS` amendments whose filer and period have no original or
     restatement in Silver, usually because the original predates 2013 Q2 or was filed under

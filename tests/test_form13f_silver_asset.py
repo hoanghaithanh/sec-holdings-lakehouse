@@ -373,6 +373,42 @@ def test_real_holdings_have_typed_values(
     assert lines[("0001566653-13-000012", 35631582)]["cusip"] == "1282102"
 
 
+# Two 2026 filers still filed `value` in thousands (Apple: 36,331 shares, value 10,512), so their
+# per-share median in dollars is far below $1. SDQ9 finds them; the unit rule stays by filing
+# date (M2 spec) and the finding goes to Thanh, not into a silent patch.
+STILL_IN_THOUSANDS_2026 = "0001906967-26-000006, 0002107460-26-000003"
+
+
+def test_real_unit_sanity_and_table_totals(
+    real_lake: tuple[LakehouseStorage, dict[str, Any]],
+) -> None:
+    """SDQ9 and SDQ12 on the real samples (slice S4)."""
+    _, results = real_lake
+    for key, result in results.items():
+        found = checks(result)
+        sdq9 = found[("form13f_holding", "sdq9_unit_sanity")]
+        assert sdq9.severity == AssetCheckSeverity.WARN, key
+        # AC10 on the samples: the data set median is a plausible share price in dollars.
+        assert 1 <= sdq9.metadata["median_price_per_share"].value <= 1000, key
+        assert sdq9.metadata["median_outside_band"].value == 0, key
+        assert sdq9.metadata["thousands_filings_above_band"].value == 0, key  # no early adopter
+        late = sdq9.metadata["dollars_filings_below_band"].value
+        assert late == (2 if key == "2026-06_2026-08" else 0), key
+        assert sdq9.passed is (late == 0), key
+        if late:
+            assert sdq9.metadata["examples"].value == STILL_IN_THOUSANDS_2026
+
+        sdq12 = found[("form13f_filing", "sdq12_table_totals")]
+        assert sdq12.severity == AssetCheckSeverity.WARN, key
+        notices = 0 if key == "2026-06_2026-08" else 2
+        assert sdq12.metadata["skipped_no_summary"].value == notices, key
+        assert sdq12.metadata["compared"].value == 10 - notices, key
+        # The samples keep 20 lines per filing (fixtures README), so no compared filing can
+        # add up: every one is counted, which shows the check reaches them all.
+        assert sdq12.metadata["mismatched_filings"].value == 10 - notices, key
+        assert not sdq12.passed, key
+
+
 # --- hand-made data sets -----------------------------------------------------------------------
 
 
@@ -732,6 +768,14 @@ def test_holding_rules_cleaning_and_reason_codes(
     assert sdq6.metadata["quarantined_holdings"].value == 5
     reasons = materialized(result)["form13f_quarantine"]["reasons"].value
     assert reasons == {"infotable:BAD_INTEGER": 4, "infotable:NO_FILING": 1}
+    # SDQ12 leaves out the four filings that lost a line to quarantine; filing 1 has 2 lines
+    # where its summary page says 10.
+    sdq12 = found[("form13f_filing", "sdq12_table_totals")]
+    assert not sdq12.passed and sdq12.severity == AssetCheckSeverity.WARN
+    assert sdq12.metadata["skipped_quarantined_lines"].value == 4
+    assert sdq12.metadata["compared"].value == 1
+    assert sdq12.metadata["entry_count_mismatch"].value == 1
+    assert sdq12.metadata["examples"].value == accession(1)
 
 
 def test_holding_quarantine_above_threshold_blocks_and_writes_nothing(
@@ -815,6 +859,8 @@ def test_every_silver_table_declares_its_checks() -> None:
         assert specs[(table, "sdq11_differing_duplicates")] is False
     assert specs[("form13f_filing", "sdq4_dates_and_types")] is True
     assert specs[("form13f_filing", "sdq10_unrecognised_values")] is False
+    assert specs[("form13f_filing", "sdq12_table_totals")] is False
+    assert specs[("form13f_holding", "sdq9_unit_sanity")] is False
     assert specs[("form13f_holding", "sdq13_cusip_format")] is False
     assert specs[("form13f_quarantine", "sdq2_key_unique")] is True
     assert specs[("form13f_quarantine", "quarantine_row_count")] is False

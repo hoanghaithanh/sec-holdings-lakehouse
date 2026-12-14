@@ -1,14 +1,16 @@
-"""Asset checks of the Silver 13F tables, slices S1 to S3 (M2 spec, "Data quality rules";
+"""Asset checks of the Silver 13F tables, slices S1 to S4 (M2 spec, "Data quality rules";
 ADR-004, ADR-005).
 
 Like Bronze, the checks run inside the asset, in two groups:
 - before any write (nothing is written if one blocks): SDQ4 dates and types, SDQ5 value unit,
   SDQ6 quarantine rate;
 - after the writes: SDQ1 rows, SDQ2 keys, SDQ3 conservation, SDQ7 referential, and the warn
-  counts SDQ10, SDQ11, SDQ13 and the quarantine row count.
+  counts SDQ9 unit sanity, SDQ10, SDQ11, SDQ12 reconciliation, SDQ13 and the quarantine row
+  count.
 
 SDQ6 is one check with two levels: it warns when any row is quarantined and blocks above the
-threshold. Every metric is a Spark aggregation that returns one row.
+threshold. Every metric is a Spark aggregation that returns one row (SDQ9 and SDQ12 also keep a
+handful of example accessions, for tuning their thresholds on real data).
 
 The effective table (S3) has its own asset, with SDQ1, SDQ2 and SDQ8 after its write.
 """
@@ -112,6 +114,15 @@ SILVER_CHECKS: tuple[Check, ...] = (
         _EFFECTIVE,
     ),
     Check(
+        "SDQ9",
+        "sdq9_unit_sanity",
+        "SDQ9: the median price per share (value_usd / shares) of the data set's SH lines is "
+        "between 1 and 1000 dollars; counts filings in THOUSANDS whose own median is above the "
+        "band (early adopters of dollars) and filings in DOLLARS whose median is below it.",
+        False,
+        _HOLDING,
+    ),
+    Check(
         "SDQ10",
         "sdq10_unrecognised_values",
         "SDQ10: counts unrecognised Y/N flags, unknown or misplaced amendment types, isamendment "
@@ -126,6 +137,15 @@ SILVER_CHECKS: tuple[Check, ...] = (
         "raw Bronze content (the latest data set wins either way).",
         False,
         _ROWS,
+    ),
+    Check(
+        "SDQ12",
+        "sdq12_table_totals",
+        "SDQ12: per filing of the data set, the holding line count equals tableentrytotal and "
+        "the sum of value_reported is within 1% (plus rounding) of tablevaluetotal. Skips "
+        "filings with quarantined lines, confidential omissions or no summary page.",
+        False,
+        _FILING,
     ),
     Check(
         "SDQ13",
@@ -325,3 +345,154 @@ def content_copies(
         .join(shared, "accession_number", "left_semi")
         .select(*keys, "_dataset", F.xxhash64(*columns).cast("string").alias("_content"))
     )
+
+
+def unit_sanity(holdings: Any) -> tuple[int, dict[str, int | float | str]]:
+    """SDQ9 on the data set's Silver holding lines: `(failures, metrics)`.
+
+    Looks only at `SH` lines with a positive share count (`PRN` amounts are dollars of
+    principal, not shares). A failure is the data set median outside `PRICE_PER_SHARE_BAND`,
+    or a filing whose own median is outside it in the direction a wrong unit would push it:
+    above for a THOUSANDS filing (it filed dollars, so x 1000 is too big), below for a DOLLARS
+    filing (it still filed thousands). A real fund of penny stocks or of Berkshire A shares
+    trips the per-filing count too, which is why SDQ9 only warns.
+    """
+    from pyspark.sql import functions as F
+
+    from sec_lakehouse.sources.form13f.silver_schemas import EXAMPLE_LIMIT, PRICE_PER_SHARE_BAND
+
+    low, high = PRICE_PER_SHARE_BAND
+    lines = holdings.where(
+        (F.col("shares_or_principal_type") == "SH") & (F.col("shares_or_principal") > 0)
+    ).select(
+        "accession_number",
+        "value_unit",
+        (F.col("value_usd").cast("double") / F.col("shares_or_principal").cast("double")).alias(
+            "price"
+        ),
+    )
+    overall = lines.agg(
+        F.count(F.lit(1)).alias("lines"), F.percentile_approx("price", 0.5).alias("median")
+    ).first()
+    per_filing = lines.groupBy("accession_number", "value_unit").agg(
+        F.percentile_approx("price", 0.5).alias("median")
+    )
+    early = (F.col("value_unit") == "THOUSANDS") & (F.col("median") > high)
+    late = (F.col("value_unit") == "DOLLARS") & (F.col("median") < low)
+    suspects = per_filing.agg(
+        F.sum(F.when(early, 1).otherwise(0)).alias("early"),
+        F.sum(F.when(late, 1).otherwise(0)).alias("late"),
+        F.slice(
+            F.sort_array(F.collect_list(F.when(early | late, F.col("accession_number")))),
+            1,
+            EXAMPLE_LIMIT,
+        ).alias("examples"),
+    ).first()  # one row; `examples` holds at most EXAMPLE_LIMIT accessions
+
+    sh_lines = int(overall["lines"] or 0)
+    median = overall["median"]
+    outside = int(median is not None and not low <= median <= high)
+    early_count = int(suspects["early"] or 0)
+    late_count = int(suspects["late"] or 0)
+    metrics: dict[str, int | float | str] = {
+        "sh_lines": sh_lines,
+        "median_outside_band": outside,
+        "thousands_filings_above_band": early_count,
+        "dollars_filings_below_band": late_count,
+        "band": f"{low:g} to {high:g} dollars per share",
+        "examples": ", ".join(suspects["examples"] or []) or "none",
+    }
+    if median is not None:
+        metrics["median_price_per_share"] = round(float(median), 4)
+    return outside + early_count + late_count, metrics
+
+
+def table_totals(
+    filings: Any, holdings: Any, quarantine: Any
+) -> tuple[int, dict[str, int | float | str]]:
+    """SDQ12: each filing's holding lines against its own summary page, `(failures, metrics)`.
+
+    `filings` are the data set's Silver filing rows, `holdings` Silver holding rows (any data
+    set; they are matched on accession), `quarantine` the data set's quarantine rows. A filing
+    is skipped when it has no summary page (notices), claims a confidential omission, or lost
+    lines to quarantine, because its lines then cannot add up. Counts must match exactly; the
+    value sum within `TABLE_VALUE_TOLERANCE` of the total plus 1 unit per line, since each line
+    and the total are rounded on their own. Both sides are in the filing's own unit.
+    """
+    from pyspark.sql import functions as F
+
+    from sec_lakehouse.sources.form13f.silver_schemas import EXAMPLE_LIMIT, TABLE_VALUE_TOLERANCE
+
+    per_line = (
+        holdings.join(filings.select("accession_number"), "accession_number", "left_semi")
+        .groupBy("accession_number")
+        .agg(
+            F.count(F.lit(1)).alias("lines"),
+            F.sum("value_reported").cast("double").alias("value_sum"),
+        )
+    )
+    with_quarantined_lines = (
+        quarantine.where(
+            (F.col("source_table") == "infotable") & F.col("accession_number").isNotNull()
+        )
+        .select("accession_number")
+        .distinct()
+        .withColumn("lines_quarantined", F.lit(True))
+    )
+    per_filing = (
+        filings.select(
+            "accession_number",
+            "table_entry_total",
+            F.col("table_value_total_reported").cast("double").alias("value_total"),
+            "is_confidential_omitted",
+        )
+        .join(per_line, "accession_number", "left")
+        .join(with_quarantined_lines, "accession_number", "left")
+    )
+    lines = F.coalesce(F.col("lines"), F.lit(0))
+    value_sum = F.coalesce(F.col("value_sum"), F.lit(0.0))
+    no_summary = F.col("table_entry_total").isNull() & F.col("value_total").isNull()
+    confidential = F.col("is_confidential_omitted").eqNullSafe(True)
+    quarantined = F.coalesce(F.col("lines_quarantined"), F.lit(False))
+    compared = ~no_summary & ~confidential & ~quarantined
+    count_off = (
+        compared & F.col("table_entry_total").isNotNull() & (lines != F.col("table_entry_total"))
+    )
+    allowed = F.greatest(F.col("value_total") * TABLE_VALUE_TOLERANCE, lines.cast("double"))
+    value_off = (
+        compared
+        & F.col("value_total").isNotNull()
+        & (F.abs(value_sum - F.col("value_total")) > allowed)
+    )
+
+    def count(condition: Any) -> Any:
+        return F.sum(F.when(condition, 1).otherwise(0))
+
+    row = per_filing.agg(
+        F.count(F.lit(1)).alias("filings"),
+        count(compared).alias("compared"),
+        count(no_summary).alias("no_summary"),
+        count(~no_summary & confidential).alias("confidential"),
+        count(~no_summary & ~confidential & quarantined).alias("quarantined"),
+        count(count_off).alias("count_off"),
+        count(value_off).alias("value_off"),
+        count(count_off | value_off).alias("mismatched"),
+        F.slice(
+            F.sort_array(F.collect_list(F.when(count_off | value_off, F.col("accession_number")))),
+            1,
+            EXAMPLE_LIMIT,
+        ).alias("examples"),
+    ).first()  # one row; `examples` holds at most EXAMPLE_LIMIT accessions
+
+    mismatched = int(row["mismatched"] or 0)
+    return mismatched, {
+        "filings": int(row["filings"] or 0),
+        "compared": int(row["compared"] or 0),
+        "skipped_no_summary": int(row["no_summary"] or 0),
+        "skipped_confidential": int(row["confidential"] or 0),
+        "skipped_quarantined_lines": int(row["quarantined"] or 0),
+        "entry_count_mismatch": int(row["count_off"] or 0),
+        "value_total_mismatch": int(row["value_off"] or 0),
+        "mismatched_filings": mismatched,
+        "examples": ", ".join(row["examples"] or []) or "none",
+    }
