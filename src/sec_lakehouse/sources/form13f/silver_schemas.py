@@ -59,6 +59,21 @@ QUARANTINE_BLOCK_RATIO = 0.01
 # explains the quarantined rows, so the one-command backfill never needs a manual step.
 QUARANTINE_BLOCK_RATIO_OVERRIDES: dict[str, float] = {}
 
+# SDQ9 (unit sanity): the median price per share, value_usd / shares, of a data set's `SH` lines
+# is expected inside this band, in dollars. A filing whose own median is above it while filed in
+# THOUSANDS looks like an early adopter of dollars (x 1000 too big); one below it while filed in
+# DOLLARS looks like it still reports thousands. First guesses from the spec, tuned on real data.
+PRICE_PER_SHARE_BAND = (1.0, 1000.0)
+# SDQ12 (reconciliation): a filing's holdings must sum to its summary page `tablevaluetotal`
+# within the larger of this share of the total and 1 unit per line (rounding). First guess,
+# tuned on real data. The line count must equal `tableentrytotal` exactly.
+TABLE_VALUE_TOLERANCE = 0.01
+# SDQ12 also counts filings whose line sum is this many times the total (or its inverse): the
+# lines and the total were filed in different units.
+UNIT_MIX_RATIO = (500.0, 2000.0)
+# How many example accession numbers a warn check records, for tuning on real data.
+EXAMPLE_LIMIT = 5
+
 
 # --- tables ----------------------------------------------------------------------------------
 
