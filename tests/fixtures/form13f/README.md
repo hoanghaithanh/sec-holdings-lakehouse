@@ -29,3 +29,9 @@ accession shared by two data sets. Each made-up filing has one made-up INFOTABLE
 (`MADE UP CORP`, CUSIP `123456789`) unless a test gives its own lines: an empty or oversized
 amount, a bad `infotable_sk`, a short CUSIP, a CINS-shaped CUSIP, an orphan line, and lines that
 change, leave or join on a re-land.
+
+The amendment tests (`tests/test_form13f_silver_effective.py`, slice S3) use made-up filings too:
+an original followed by a `RESTATEMENT` or a `NEW HOLDINGS` amendment, `NEW HOLDINGS` before a
+later restatement, same-day amendments ordered by `amendmentno`, an addition with no original,
+a `13F-HR/A` with no amendment type, two originals for one period, and a `13F-NT/A`
+`RESTATEMENT` after the report. Most of them are small in-memory filing frames, not Bronze.

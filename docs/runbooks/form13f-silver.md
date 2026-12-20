@@ -5,16 +5,19 @@ do after a Bronze re-land or a blocked run. Background: [M2 spec](../specs/m2-si
 [ADR-005](../adr/005-silver-keys-layout-and-write-strategy.md),
 [walkthrough](../guides/form13f-silver-filing-walkthrough.md).
 
-As of slice S2, one job, `form13f_silver_job`, refreshes three tables for one data set (one
-partition, the same keys as Bronze):
+As of slice S3, one job, `form13f_silver_job`, refreshes three tables for one data set (one
+partition, the same keys as Bronze), then recomputes a fourth one for all data sets:
 
 - `silver/form13f_filing`: one typed row per filing, Delta-partitioned by `period_of_report`;
 - `silver/form13f_holding`: one typed row per holding line, with `value_usd` in dollars,
   Delta-partitioned by `period_of_report`;
-- `silver/form13f_quarantine`: the Bronze rows that failed a rule, partitioned by `_dataset`.
+- `silver/form13f_quarantine`: the Bronze rows that failed a rule, partitioned by `_dataset`;
+- `silver/form13f_filing_effective`: one row per filing with its amendment role (`BASE`,
+  `ADDITION`, `SUPERSEDED`, `NOT_HOLDINGS`, `UNCLASSIFIED`), not partitioned. It is rebuilt from
+  the whole filing table at the end of every run ([ADR-004](../adr/004-amendment-resolution-in-silver.md),
+  [walkthrough](../guides/form13f-silver-effective-walkthrough.md)).
 
-The effective table (S3) joins the same job later. A Silver run reads Bronze only:
-it makes no SEC request and works with `SEC_USER_AGENT` unset.
+A Silver run reads Bronze only: it makes no SEC request and works with `SEC_USER_AGENT` unset.
 
 ## Before the first run
 
@@ -44,6 +47,9 @@ dc exec dagster-daemon dagster job backfill -w /opt/dagster/home/workspace.yaml 
 Check: the run is green, and `silver/form13f_filing` and `silver/form13f_holding` each show
 `inserted`, `updated`, `deleted`, `quarantined` and `superseded` in their metadata. A rerun with
 nothing changed in Bronze shows `0, 0, 0` for both and writes no new filing or holding version.
+`silver/form13f_filing_effective` shows the same three counts for the whole table; its
+`after_dataset` names the data set of the run. A new data set can update old rows there: a 2026
+restatement of a 2022 report turns the 2022 original into `SUPERSEDED`.
 
 ## Full backfill
 
@@ -53,7 +59,9 @@ dc exec dagster-daemon dagster job backfill -w /opt/dagster/home/workspace.yaml 
 ```
 
 The order of the data sets does not matter: each accession ends up with the copy from the
-latest data set that holds it, whichever ran first (ADR-005).
+latest data set that holds it, whichever ran first (ADR-005). The effective table runs after
+every data set (54 short extra steps); the last one sees the final filing table, so its roles
+do not depend on the order either (ADR-004).
 
 ## Rerun one data set
 
@@ -103,6 +111,20 @@ The quarantine's `reasons` metadata counts rows per table and code (`infotable:B
 `submission:BAD_DATE`). Holding lines have `source_table = 'infotable'` and their raw line in
 `raw_row`.
 
+## A run that fails SDQ8 (effective table)
+
+SDQ8 runs after the effective table is written and blocks the run when a filer and period has two
+`BASE` rows, or has an original or restatement but no `BASE`, when an `ADDITION` is not after its
+`BASE`, or when the table and `silver/form13f_filing` hold different accessions. The roles are a
+pure function of the filing table, so a failure points at a bug in the rule, not at the data:
+read the counts in the check's metadata, fix the code in a PR, and rerun any one data set. The
+filing, holding and quarantine tables written by the same run are fine; only the effective table
+needs the rerun.
+
+To recompute only the effective table (for example after such a fix), materialize
+`silver/form13f_filing_effective` on its own in the UI (**Assets → silver/form13f_filing_effective
+→ Materialize**). It needs no partition.
+
 ## Warn counts worth a look
 
 - SDQ11 (`differing_keys`): accessions or holding lines that another data set also holds with
@@ -110,3 +132,17 @@ The quarantine's `reasons` metadata counts rows per table and code (`infotable:B
   acceptance report.
 - SDQ13 (`cusip_format_not_ok`): holding lines whose CUSIP is not 9 letters or digits, kept as
   filed. Real 2013 data has CUSIPs that lost their leading zeros (`1282102` for `001282102`).
+- SDQ8 counts on `silver/form13f_filing_effective` (the whole table, not one data set):
+  - `base_missing`: `NEW HOLDINGS` amendments whose filer and period have no original or
+    restatement in Silver, usually because the original predates 2013 Q2 or was filed under
+    another CIK (M3).
+  - `groups_without_base_candidate`: filers and periods with amendments but no original or
+    restatement.
+  - `notice_restatements_after_base` (Q7): a `13F-NT/A` `RESTATEMENT` after the `BASE`. Silver
+    keeps the report; backlog item "13F-NT/A RESTATEMENT semantics" looks at these.
+  - `quarantined_restatements_in_a_group` (Q13): a quarantined restatement whose filer and period
+    have a `BASE`, which may be the older report the restatement replaced. Fix the quarantine
+    reason, then rerun the data set.
+  - Profile only: `groups_with_several_originals` (refiled `13F-HR`),
+    `same_day_base_candidates` (amendment number or accession decided the `BASE`),
+    `amendments_without_amendment_no`, and the row count per role.

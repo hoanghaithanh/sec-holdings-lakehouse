@@ -305,6 +305,34 @@ def test_real_restatement_and_notice_values(
     assert latest["table_value_total_usd"] == latest["table_value_total_reported"]
 
 
+def test_real_amendment_roles(
+    real_lake: tuple[LakehouseStorage, dict[str, Any]], spark_resource: SparkResource
+) -> None:
+    """S3 on the real samples (AC11 examples). No sample holds the original of a restatement."""
+    from sec_lakehouse.assets.form13f_silver_effective import silver_form13f_filing_effective
+
+    storage, _ = real_lake
+    result = materialize(
+        [silver_form13f_filing_effective],
+        resources={"spark": spark_resource, "storage": storage},
+    )
+    rows = {
+        r["accession_number"]: r
+        for r in read(spark_resource, storage, "form13f_filing_effective").collect()
+    }
+    assert set(rows) == set(filings(spark_resource, storage))
+    roles = [r["effective_role"] for r in rows.values()]
+    assert (roles.count("BASE"), roles.count("NOT_HOLDINGS"), len(roles)) == (26, 4, 30)
+    restatement = rows["0001085146-22-003667"]  # 13F-HR/A RESTATEMENT for 2022 Q2
+    assert restatement["effective_role"] == "BASE"
+    assert restatement["base_accession_number"] == "0001085146-22-003667"
+    notice = rows["0000950123-13-003781"]  # 13F-NT/A with NEW HOLDINGS: still a notice
+    assert notice["effective_role"] == "NOT_HOLDINGS"
+    assert notice["base_missing"] is False
+    for evaluation in result.get_asset_check_evaluations():
+        assert evaluation.passed, evaluation.check_name
+
+
 def test_real_holdings_have_typed_values(
     real_lake: tuple[LakehouseStorage, dict[str, Any]], spark_resource: SparkResource
 ) -> None:

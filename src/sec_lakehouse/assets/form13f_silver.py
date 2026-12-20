@@ -13,8 +13,8 @@ One multi-asset handles one Bronze data set per run (one Dagster partition each,
 6. Replace the data set's quarantine partition.
 7. Checks after writing.
 
-Silver makes no HTTP request and never reads the SEC resource. The effective table (S3) joins
-this asset in a later slice.
+Silver makes no HTTP request and never reads the SEC resource. The effective table (S3) is its
+own unpartitioned asset downstream of the filing table (`form13f_silver_effective`).
 """
 
 # No `from __future__ import annotations` here: Dagster inspects the context annotation at runtime.
