@@ -1,4 +1,4 @@
-"""Silver layer, slices S1 and S2: typed 13F filings, holdings and quarantine (M2 spec, ADR-005).
+"""Silver layer: typed 13F filings, holdings and quarantine (M2 spec slices S1, S2, S4; ADR-005).
 
 One multi-asset handles one Bronze data set per run (one Dagster partition each, as in Bronze):
 
@@ -46,6 +46,8 @@ from sec_lakehouse.assets.form13f_silver_checks import (
     key_problems,
     silver_check_result,
     silver_check_specs,
+    table_totals,
+    unit_sanity,
     value_unit_problems,
 )
 from sec_lakehouse.delta_tables import (
@@ -511,6 +513,10 @@ def silver_form13f(
             else no_shared
         )
         bad_cusips = hsplit.good.where(~F.col("cusip_format_ok")).count()
+        unit_suspects, unit_metrics = unit_sanity(my_holdings)
+        total_mismatches, total_metrics = table_totals(
+            filings.where(F.col("_dataset") == key), holdings, quarantine
+        )
         reasons = {
             f"{r['source_table']}:{r['code']}": int(r["count"])
             for r in quarantine.select("source_table", F.explode("reason_codes").alias("code"))
@@ -573,6 +579,14 @@ def silver_form13f(
                 table=FILING_TABLE,
                 metrics=f_dupes,
             ),
+            silver_check_result(
+                "SDQ12",
+                filing_key,
+                key,
+                total_mismatches,
+                table=FILING_TABLE,
+                metrics=total_metrics,
+            ),
         ]
         post_holding = [
             silver_check_result(
@@ -611,6 +625,14 @@ def silver_form13f(
                 holdings_without_filing,
                 table=HOLDING_TABLE,
                 metrics={"without_filing": holdings_without_filing},
+            ),
+            silver_check_result(
+                "SDQ9",
+                holding_key,
+                key,
+                unit_suspects,
+                table=HOLDING_TABLE,
+                metrics=unit_metrics,
             ),
             silver_check_result(
                 "SDQ11",
